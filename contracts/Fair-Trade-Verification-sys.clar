@@ -6,10 +6,17 @@
 (define-constant err-invalid-certification (err u1005))
 (define-constant err-expired-certification (err u1006))
 (define-constant err-insufficient-balance (err u1007))
+(define-constant err-invalid-bid (err u1008))
+(define-constant err-bid-not-found (err u1009))
+(define-constant err-bid-expired (err u1010))
+(define-constant err-invalid-quantity (err u1011))
+(define-constant err-insufficient-stock (err u1012))
 
 (define-data-var verification-fee uint u1000000)
 (define-data-var total-verifications uint u0)
 (define-data-var contract-balance uint u0)
+(define-data-var total-bids uint u0)
+(define-data-var marketplace-fee-rate uint u250)
 
 (define-map producers principal
   {
@@ -64,6 +71,20 @@
 
 (define-map producer-certifiers principal (list 10 principal))
 
+(define-map bids uint
+  {
+    product-id: (string-ascii 100),
+    bidder: principal,
+    bid-amount: uint,
+    quantity: uint,
+    expiry-block: uint,
+    is-active: bool,
+    created-at: uint
+  }
+)
+
+(define-map product-bids (string-ascii 100) (list 20 uint))
+
 (define-read-only (get-producer (producer principal))
   (map-get? producers producer)
 )
@@ -113,6 +134,36 @@
 (define-read-only (get-product-verification-count (product-id (string-ascii 100)))
   (match (map-get? products product-id)
     product (get verification-count product)
+    u0
+  )
+)
+
+(define-read-only (get-bid (bid-id uint))
+  (map-get? bids bid-id)
+)
+
+(define-read-only (get-product-bids (product-id (string-ascii 100)))
+  (map-get? product-bids product-id)
+)
+
+(define-read-only (get-total-bids)
+  (var-get total-bids)
+)
+
+(define-read-only (get-marketplace-fee-rate)
+  (var-get marketplace-fee-rate)
+)
+
+(define-read-only (is-bid-active (bid-id uint))
+  (match (map-get? bids bid-id)
+    bid (and (get is-active bid) (> (get expiry-block bid) stacks-block-height))
+    false
+  )
+)
+
+(define-read-only (get-highest-bid (product-id (string-ascii 100)))
+  (match (map-get? product-bids product-id)
+    bid-list (fold get-max-bid bid-list u0)
     u0
   )
 )
@@ -272,6 +323,91 @@
   )
 )
 
+(define-public (place-bid 
+  (product-id (string-ascii 100))
+  (bid-amount uint)
+  (quantity uint)
+  (expiry-blocks uint)
+)
+  (let 
+    (
+      (current-block stacks-block-height)
+      (bid-id (var-get total-bids))
+      (expiry-block (+ current-block expiry-blocks))
+    )
+    (if (and (> bid-amount u0) (> quantity u0) (is-some (map-get? products product-id)))
+      (begin
+        (try! (stx-transfer? bid-amount tx-sender (as-contract tx-sender)))
+        (map-set bids bid-id
+          {
+            product-id: product-id,
+            bidder: tx-sender,
+            bid-amount: bid-amount,
+            quantity: quantity,
+            expiry-block: expiry-block,
+            is-active: true,
+            created-at: current-block
+          }
+        )
+        (update-product-bids product-id bid-id)
+        (var-set total-bids (+ bid-id u1))
+        (ok bid-id)
+      )
+      err-invalid-bid
+    )
+  )
+)
+
+(define-public (accept-bid (bid-id uint))
+  (match (map-get? bids bid-id)
+    bid
+    (match (map-get? products (get product-id bid))
+      product
+      (if (and 
+            (is-eq tx-sender (get producer product))
+            (get is-active bid)
+            (> (get expiry-block bid) stacks-block-height)
+            (>= (get units-available product) (get quantity bid))
+          )
+        (let 
+          (
+            (marketplace-fee (/ (* (get bid-amount bid) (var-get marketplace-fee-rate)) u10000))
+            (producer-payment (- (get bid-amount bid) marketplace-fee))
+            (new-stock (- (get units-available product) (get quantity bid)))
+          )
+          (begin
+            (try! (as-contract (stx-transfer? producer-payment tx-sender (get producer product))))
+            (var-set contract-balance (+ (var-get contract-balance) marketplace-fee))
+            (map-set bids bid-id (merge bid { is-active: false }))
+            (map-set products (get product-id bid)
+              (merge product { units-available: new-stock })
+            )
+            (ok true)
+          )
+        )
+        err-invalid-bid
+      )
+      err-product-not-found
+    )
+    err-bid-not-found
+  )
+)
+
+(define-public (cancel-bid (bid-id uint))
+  (match (map-get? bids bid-id)
+    bid
+    (if (or (is-eq tx-sender (get bidder bid)) (<= (get expiry-block bid) stacks-block-height))
+      (begin
+        (try! (as-contract (stx-transfer? (get bid-amount bid) tx-sender (get bidder bid))))
+        (map-set bids bid-id (merge bid { is-active: false }))
+        (ok true)
+      )
+      err-not-authorized
+    )
+    err-bid-not-found
+  )
+)
+
 (define-private (update-producer-product-count (producer principal))
   (match (map-get? producers producer)
     producer-data
@@ -320,5 +456,26 @@
       (ok (map-set products product-id updated-product))
     )
     err-product-not-found
+  )
+)
+
+(define-private (update-product-bids (product-id (string-ascii 100)) (bid-id uint))
+  (match (map-get? product-bids product-id)
+    current-bids
+    (let ((updated-bids (unwrap-panic (as-max-len? (append current-bids bid-id) u20))))
+      (map-set product-bids product-id updated-bids)
+    )
+    (map-set product-bids product-id (list bid-id))
+  )
+)
+
+(define-private (get-max-bid (bid-id uint) (current-max uint))
+  (match (map-get? bids bid-id)
+    bid
+    (if (and (get is-active bid) (> (get bid-amount bid) current-max))
+      (get bid-amount bid)
+      current-max
+    )
+    current-max
   )
 )
