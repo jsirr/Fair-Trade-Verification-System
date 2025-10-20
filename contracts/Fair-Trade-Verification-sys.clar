@@ -11,12 +11,17 @@
 (define-constant err-bid-expired (err u1010))
 (define-constant err-invalid-quantity (err u1011))
 (define-constant err-insufficient-stock (err u1012))
+(define-constant err-review-not-found (err u1013))
+(define-constant err-already-reviewed (err u1014))
+(define-constant err-not-reviewer (err u1015))
+(define-constant err-invalid-rating (err u1016))
 
 (define-data-var verification-fee uint u1000000)
 (define-data-var total-verifications uint u0)
 (define-data-var contract-balance uint u0)
 (define-data-var total-bids uint u0)
 (define-data-var marketplace-fee-rate uint u250)
+(define-data-var total-reviews uint u0)
 
 (define-map producers principal
   {
@@ -84,6 +89,31 @@
 )
 
 (define-map product-bids (string-ascii 100) (list 20 uint))
+
+(define-map reviews uint
+  {
+    product-id: (string-ascii 100),
+    reviewer: principal,
+    bid-id: uint,
+    rating: uint,
+    comment: (string-ascii 500),
+    created-at: uint,
+    is-verified-purchase: bool
+  }
+)
+
+(define-map product-reviews (string-ascii 100) (list 50 uint))
+
+(define-map buyer-product-reviews { buyer: principal, product-id: (string-ascii 100) } uint)
+
+(define-map review-responses uint
+  {
+    review-id: uint,
+    responder: principal,
+    response: (string-ascii 500),
+    created-at: uint
+  }
+)
 
 (define-read-only (get-producer (producer principal))
   (map-get? producers producer)
@@ -164,6 +194,43 @@
 (define-read-only (get-highest-bid (product-id (string-ascii 100)))
   (match (map-get? product-bids product-id)
     bid-list (fold get-max-bid bid-list u0)
+    u0
+  )
+)
+
+(define-read-only (get-review (review-id uint))
+  (map-get? reviews review-id)
+)
+
+(define-read-only (get-product-reviews (product-id (string-ascii 100)))
+  (map-get? product-reviews product-id)
+)
+
+(define-read-only (get-review-response (review-id uint))
+  (map-get? review-responses review-id)
+)
+
+(define-read-only (get-total-reviews)
+  (var-get total-reviews)
+)
+
+(define-read-only (has-reviewed (buyer principal) (product-id (string-ascii 100)))
+  (is-some (map-get? buyer-product-reviews { buyer: buyer, product-id: product-id }))
+)
+
+(define-read-only (get-product-average-rating (product-id (string-ascii 100)))
+  (match (map-get? product-reviews product-id)
+    review-list
+    (let 
+      (
+        (total-rating (fold sum-ratings review-list u0))
+        (review-count (len review-list))
+      )
+      (if (> review-count u0)
+        (/ total-rating review-count)
+        u0
+      )
+    )
     u0
   )
 )
@@ -408,6 +475,79 @@
   )
 )
 
+(define-public (submit-review 
+  (product-id (string-ascii 100))
+  (bid-id uint)
+  (rating uint)
+  (comment (string-ascii 500))
+)
+  (let 
+    (
+      (review-id (var-get total-reviews))
+      (current-block stacks-block-height)
+      (review-key { buyer: tx-sender, product-id: product-id })
+    )
+    (asserts! (and (> rating u0) (<= rating u100)) err-invalid-rating)
+    (asserts! (not (has-reviewed tx-sender product-id)) err-already-reviewed)
+    (match (map-get? bids bid-id)
+      bid
+      (match (map-get? products product-id)
+        product
+        (if (and 
+              (is-eq (get product-id bid) product-id)
+              (is-eq (get bidder bid) tx-sender)
+              (not (get is-active bid))
+            )
+          (begin
+            (map-set reviews review-id
+              {
+                product-id: product-id,
+                reviewer: tx-sender,
+                bid-id: bid-id,
+                rating: rating,
+                comment: comment,
+                created-at: current-block,
+                is-verified-purchase: true
+              }
+            )
+            (update-product-reviews-list product-id review-id)
+            (map-set buyer-product-reviews review-key review-id)
+            (var-set total-reviews (+ review-id u1))
+            (ok review-id)
+          )
+          err-not-authorized
+        )
+        err-product-not-found
+      )
+      err-bid-not-found
+    )
+  )
+)
+
+(define-public (respond-to-review (review-id uint) (response (string-ascii 500)))
+  (match (map-get? reviews review-id)
+    review
+    (match (map-get? products (get product-id review))
+      product
+      (if (is-eq tx-sender (get producer product))
+        (let ((current-block stacks-block-height))
+          (ok (map-set review-responses review-id
+            {
+              review-id: review-id,
+              responder: tx-sender,
+              response: response,
+              created-at: current-block
+            }
+          ))
+        )
+        err-not-authorized
+      )
+      err-product-not-found
+    )
+    err-review-not-found
+  )
+)
+
 (define-private (update-producer-product-count (producer principal))
   (match (map-get? producers producer)
     producer-data
@@ -477,5 +617,22 @@
       current-max
     )
     current-max
+  )
+)
+
+(define-private (update-product-reviews-list (product-id (string-ascii 100)) (review-id uint))
+  (match (map-get? product-reviews product-id)
+    current-reviews
+    (let ((updated-reviews (unwrap-panic (as-max-len? (append current-reviews review-id) u50))))
+      (map-set product-reviews product-id updated-reviews)
+    )
+    (map-set product-reviews product-id (list review-id))
+  )
+)
+
+(define-private (sum-ratings (review-id uint) (total uint))
+  (match (map-get? reviews review-id)
+    review (+ total (get rating review))
+    total
   )
 )
